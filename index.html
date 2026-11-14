@@ -750,6 +750,17 @@
       </div>
     </div>
 
+    <details id="raceImport" class="card hidden" style="margin-bottom:14px">
+      <summary>Importa qualifiche e gara</summary>
+      <div class="field" style="margin-top:10px">
+        <label for="raceImportText">Incolla il blocco risultati oppure carica il file TXT o TSV</label>
+        <textarea id="raceImportText" rows="5" spellcheck="false" placeholder="Incolla qui il blocco di importazione"></textarea>
+        <input id="raceImportFile" type="file" accept=".txt,.tsv,text/plain,text/tab-separated-values">
+      </div>
+      <button class="btn alt" id="raceImportApply" type="button">Compila risultati</button>
+      <p id="raceImportStatus" role="status" aria-live="polite"></p>
+    </details>
+
     <div class="race-summary">
       <div class="card"><div class="muted">Piloti</div><strong id="rcDriversCount">0</strong></div>
       <div class="card"><div class="muted">Risultati compilati</div><strong id="rcFilledCount">0</strong></div>
@@ -1829,6 +1840,7 @@ function renderRaceControl(){
  const canUse=Boolean(race&&availableDrivers.length);
  empty.classList.toggle('hidden',canUse);
  actions.classList.toggle('hidden',!canUse);
+ $('#raceImport').classList.toggle('hidden',!canUse);
  list.innerHTML='';
 
  if(!canUse){
@@ -1909,6 +1921,95 @@ function updateRaceControlSummary(){
  $('#rcPoleName').textContent=poleRow?driverName(Number(poleRow.dataset.driverId)):'—';
  $('#rcFastestName').textContent=fastRow?driverName(Number(fastRow.dataset.driverId)):'—';
 }
+
+function parseRaceImport(source, round, drivers){
+ const lines=source.trim().split(/\r?\n/);
+ if(lines.shift()?.trim().toUpperCase()!==`R${round}`){
+   throw new Error(`Il file deve iniziare con R${round}, il round del GP selezionato.`);
+ }
+ const normalizeId=value=>String(value||'').trim().toLowerCase();
+ const lapTime=/^\+?(?:\d+:)?\d{1,2}[.,]\d{3}$/;
+ const gridPositions=new Set(), racePositions=new Set(), matched=new Set(), awards=new Set();
+ const problems=[];
+ const imported=[];
+ lines.forEach((line,index)=>{
+   if(!line.trim())return;
+   const columns=line.split('\t').map(value=>value.trim());
+   const [eaId,grid,qualifying,position,raceTime,flags='',seconds='']=columns;
+   const matches=drivers.filter(driver=>normalizeId(driver.ea_id)===normalizeId(eaId));
+   const invalid=(message)=>problems.push(`Riga ${index+2} (${eaId}): ${message}`);
+   if(!eaId||matches.length!==1)return invalid('EA ID assente, ambiguo o fuori dalle righe del GP. Controlla i convocati.');
+   const driver=matches[0];
+   if(matched.has(driver.id))return invalid('pilota ripetuto.');
+   matched.add(driver.id);
+   const validPosition=value=>/^([1-9]|[12]\d|30)$/.test(value);
+   if(columns.length<5||columns.length>7||!validPosition(grid)||!validPosition(position)){
+     return invalid('servono griglia e posizione da 1 a 30 e colonne separate da tabulazioni.');
+   }
+   if(gridPositions.has(grid)||racePositions.has(position))return invalid('posizione di griglia o di gara ripetuta.');
+   gridPositions.add(grid);
+   racePositions.add(position);
+   const retired=value=>/^(RIT|DNF|DNS|DSQ)$/i.test(value);
+   if(!(lapTime.test(qualifying)||retired(qualifying))||
+      !(lapTime.test(raceTime)||retired(raceTime)||/^\+\d+ (giro|giri)$/i.test(raceTime))||
+      qualifying.length>24||raceTime.length>24){
+     return invalid('tempo, distacco o stato non valido.');
+   }
+   const annotations=flags.toUpperCase();
+   if(!/^(?:P?V?|VP)$/.test(annotations)||[...annotations].some(flag=>awards.has(flag))){
+     return invalid('usa P per la pole e V per il giro veloce, una sola volta ciascuno.');
+   }
+   if(seconds&&!/^\d+(?:[.,][05])?$/.test(seconds))return invalid('penalità in secondi non valida.');
+   [...annotations].forEach(flag=>awards.add(flag));
+   const status=value=>retired(value)?value.toUpperCase().replace('DNF','RIT'):value.replace(',','.');
+   imported.push({driverId:driver.id,values:{
+     grid_position:grid,qualifying_time:status(qualifying),position,
+     race_time_gap:status(raceTime),pole:annotations.includes('P'),
+     fastest_lap:annotations.includes('V'),dnf:retired(raceTime),
+     ...(seconds?{penalty_seconds:seconds.replace(',','.')}:{}),
+   }});
+ });
+ const missing=drivers.filter(driver=>!matched.has(driver.id));
+ if(missing.length)problems.push('Piloti del GP mancanti nel file: '+missing.map(driver=>driver.ea_id||driverName(driver.id)).join(', ')+'.');
+ if(problems.length)throw new Error(problems.join(' '));
+ return imported;
+}
+
+$('#raceImportFile').addEventListener('change',async event=>{
+ const file=event.target.files[0];
+ if(!file)return;
+ try{
+   $('#raceImportText').value=await file.text();
+   $('#raceImportStatus').textContent='File caricato. Premi Compila risultati.';
+ }catch{
+   $('#raceImportStatus').textContent='Impossibile leggere il file.';
+ }
+ event.target.value='';
+});
+
+$('#raceImportApply').addEventListener('click',()=>{
+ const race=selectedRace();
+ const rows=new Map([...document.querySelectorAll('#raceControlList .race-row')].map(row=>[Number(row.dataset.driverId),row]));
+ const message=$('#raceImportStatus');
+ if(!race||!rows.size)return;
+ try{
+   const drivers=state.drivers.filter(driver=>rows.has(Number(driver.id)));
+   const imported=parseRaceImport($('#raceImportText').value,race.round,drivers);
+   imported.forEach(({driverId,values})=>{
+     const row=rows.get(Number(driverId));
+     Object.entries(values).forEach(([key,value])=>{
+       const input=row.querySelector(`[data-field="${key}"]`);
+       if(input.type==='checkbox')input.checked=value;
+       else input.value=value;
+     });
+     row.dispatchEvent(new Event('input'));
+   });
+   updateRaceControlSummary();
+   message.textContent=`${imported.length} piloti compilati per ${race.name}. Controlla i risultati, poi salva o pubblica.`;
+ }catch(error){
+   message.textContent=error.message;
+ }
+});
 
 function collectRaceControlResults(isPublished){
  const race=selectedRace();
@@ -2031,6 +2132,7 @@ $('#profileDriverSelect').addEventListener('change',e=>renderProfile(Number(e.ta
 
 $('#raceControlRace').addEventListener('change',e=>{
  state.raceControlRaceId=Number(e.target.value)||null;
+ $('#raceImportStatus').textContent='';
 
  const ps=$('#profileDriverSelect');
  if(ps){const cur=ps.value;ps.innerHTML='<option value="">Seleziona un pilota</option>'+state.drivers.map(d=>`<option value="${d.id}">${esc(driverName(d.id))} — ${esc(d.ea_id||'')}</option>`).join('');if(cur&&state.drivers.some(d=>d.id==cur))ps.value=cur;if(!ps.value&&state.drivers[0])ps.value=String(state.drivers[0].id);if(ps.value)renderProfile(Number(ps.value))}
