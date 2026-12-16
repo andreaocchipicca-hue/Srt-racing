@@ -2340,7 +2340,12 @@ db.auth.onAuthStateChange((event,session)=>{
 
   function calledRaceEntries(race) {
     if (!race) return [];
-    return state.entries.filter(entry => entry.race_id == race.id && (entry.status === 'present' || entry.status === 'wild'));
+    const eligibleIds = new Set(state.drivers
+      .filter(driver => driver.status !== 'suspended')
+      .map(driver => Number(driver.id)));
+    return state.entries.filter(entry => entry.race_id == race.id &&
+      eligibleIds.has(Number(entry.driver_id)) &&
+      (entry.status === 'present' || entry.status === 'wild'));
   }
 
   function isHistoricAustraliaRace(race) {
@@ -2416,14 +2421,19 @@ db.auth.onAuthStateChange((event,session)=>{
   function driverStandings(race) {
     const results = resultsThroughRace(race);
     const officialIds = new Set(officialDrivers(race).map(driver => Number(driver.id)));
-    const candidates = state.drivers.filter(driver => officialIds.has(Number(driver.id)) || ((driver.is_wild || driver.status === 'suspended') && results.filter(row => row.driver_id == driver.id).reduce((sum,row) => sum + Number(row.points || 0),0) > 0));
+    const candidates = state.drivers.filter(driver =>
+      driver.status !== 'suspended' &&
+      (officialIds.has(Number(driver.id)) || (driver.is_wild &&
+        results.filter(row => row.driver_id == driver.id)
+          .reduce((sum, row) => sum + Number(row.points || 0), 0) > 0))
+    );
     return candidates.map(driver => {
       const rows = results.filter(result => result.driver_id == driver.id);
       return {
         driver,
         rows,
         teamId: driverTeamAtRace(driver, race, rows),
-        graphicWild: Boolean(driver.is_wild || driver.status === 'suspended'),
+        graphicWild: Boolean(driver.is_wild),
         points: rows.reduce((sum, result) => sum + Number(result.points || 0), 0),
         wins: rows.filter(result => Number(result.position) === 1).length,
         podiums: rows.filter(result => Number(result.position) > 0 && Number(result.position) <= 3).length
@@ -2673,7 +2683,7 @@ db.auth.onAuthStateChange((event,session)=>{
   }
 
   function graphicTeam(item) {
-    if (item.graphicWild || item.driver?.is_wild || item.driver?.status === 'suspended') {
+    if (item.driver?.status !== 'suspended' && (item.graphicWild || item.driver?.is_wild)) {
       return {id: 'srt-wild', name: 'WILD', color: '#b68a18'};
     }
     return state.teams.find(team => team.id == item.teamId) || {id: null, name: 'Senza scuderia', color: '#555b66'};
@@ -2828,7 +2838,7 @@ db.auth.onAuthStateChange((event,session)=>{
     return AUSTRALIA_2026_GRID.map((driverId, index) => {
       const result = raceResults.find(item => Number(item.driver_id) === driverId);
       const driver = state.drivers.find(item => Number(item.id) === driverId);
-      if (!driver || !result) return null;
+      if (!driver || driver.status === 'suspended' || !result) return null;
       return {
         result: {...result, qualifying_time: result.qualifying_time || AUSTRALIA_2026_QUALIFYING[driverId]},
         driver,
